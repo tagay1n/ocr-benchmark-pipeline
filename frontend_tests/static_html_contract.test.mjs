@@ -84,6 +84,9 @@ test("OCR verification page exposes run, comparison, and resolution hooks", () =
     'id="recalculate-btn"',
     'id="filter"',
     'id="progress"',
+    'id="run-progress"',
+    'id="progress-activity"',
+    'id="show-waiting-btn"',
     'id="counters"',
     'id="findings"',
     'id="page-prev"',
@@ -99,7 +102,7 @@ test("OCR verification page exposes run, comparison, and resolution hooks", () =
   assert.equal(pageModule.includes('`/api/ocr-verification/${endpoint}`'), true);
   assert.equal(pageModule.includes('category=${encodeURIComponent(filterSelect.value)}'), true);
   assert.equal(pageModule.includes("limit=25"), true);
-  assert.equal(pageModule.includes('/api/ocr-verification/findings/${finding.layout_id}'), true);
+  assert.equal(pageModule.includes('/api/ocr-verification/findings/${layoutId}'), true);
   assert.equal(pageModule.includes('/api/ocr-verification/layouts/${finding.layout_id}/crop'), true);
   assert.equal(pageModule.includes('image.loading = "lazy"'), true);
   assert.doesNotMatch(pageModule, /setInterval\(\(\) => \{\s*refreshAll\(/);

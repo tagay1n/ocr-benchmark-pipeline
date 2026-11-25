@@ -3,24 +3,33 @@ import {
   compactDiff,
   evidenceLabel,
   verificationControlState,
+  verificationProgress,
 } from "./ocr_verification_utils.mjs";
 
 const runBtn = document.getElementById("run-btn");
 const recalculateBtn = document.getElementById("recalculate-btn");
 const filterSelect = document.getElementById("filter");
-const progress = document.getElementById("progress");
+const progressLabel = document.getElementById("progress-label");
+const progressBar = document.getElementById("run-progress");
+const progressActivity = document.getElementById("progress-activity");
 const counters = document.getElementById("counters");
 const findingsRoot = document.getElementById("findings");
 const empty = document.getElementById("empty");
+const emptyMessage = document.getElementById("empty-message");
+const showWaitingBtn = document.getElementById("show-waiting-btn");
 const pagePrev = document.getElementById("page-prev");
 const pageNext = document.getElementById("page-next");
 const pageLabel = document.getElementById("page-label");
 
 let statusPayload = { is_running: false, run: null, counters: {} };
-let findings = [];
+const findingCards = new Map();
+const drafts = new Map();
 const pendingActions = new Set();
+const pendingFindingActions = new Set();
 let recalculateInFlight = false;
 let statusPollInFlight = false;
+let statusRequestVersion = 0;
+let findingsRequestVersion = 0;
 const pageSize = 25;
 let pageOffset = 0;
 let pageTotal = 0;
@@ -63,9 +72,19 @@ function renderStatus() {
   );
   recalculateBtn.disabled = controls.recalculateDisabled;
   recalculateBtn.title = controls.recalculateTitle;
-  const completed = Number(run?.completed_tasks || 0);
-  const total = Number(run?.total_tasks || 0);
-  progress.textContent = run ? `${String(run.status).replaceAll("_", " ")} · ${completed}/${total}` : "Idle";
+  const { label, value, max, activity } = verificationProgress(run, {
+    recalculating: statusPayload.recalculation_running,
+  });
+  if (progressLabel.textContent !== label) progressLabel.textContent = label;
+  if (progressActivity.textContent !== activity) progressActivity.textContent = activity;
+  progressActivity.hidden = !activity;
+  progressBar.hidden = !max && run?.status !== "preparing";
+  if (value === null) {
+    progressBar.removeAttribute("value");
+  } else {
+    if (progressBar.max !== max) progressBar.max = max;
+    if (progressBar.value !== value || !progressBar.hasAttribute("value")) progressBar.value = value;
+  }
   counters.replaceChildren();
   for (const [name, count] of Object.entries(statusPayload.counters || {})) {
     const span = document.createElement("span");
@@ -73,6 +92,16 @@ function renderStatus() {
     span.textContent = `${name.replaceAll("_", " ")}: ${count}`;
     counters.appendChild(span);
   }
+  for (const card of findingCards.values()) card.updateActions?.();
+  renderEmptyState();
+}
+
+function renderEmptyState() {
+  const awaitingFindings = statusPayload.is_running && filterSelect.value === "attention";
+  emptyMessage.textContent = awaitingFindings
+    ? "Findings that need attention will appear as model checks finish."
+    : "No verification findings in this view.";
+  showWaitingBtn.hidden = !awaitingFindings || !statusPayload.counters?.waiting;
 }
 
 function badge(text, className = "") {
@@ -80,6 +109,16 @@ function badge(text, className = "") {
   span.className = `badge ${className}`.trim();
   span.textContent = text;
   return span;
+}
+
+function appendFindingBadges(head, finding) {
+  const state = finding.evidence_state || finding.state;
+  const stateClass = state.startsWith("agreed") ? "agreed"
+    : state.startsWith("disagreement") ? "disagreement"
+    : state === "manual_check" ? "manual" : "reduced";
+  head.append(badge(evidenceLabel(finding), stateClass));
+  if (finding.state === "waiting" && state !== "waiting") head.append(badge("Waiting for models"));
+  if (finding.resolved) head.append(badge("Resolved", "agreed"));
 }
 
 function appendDiff(pre, baseline, content) {
@@ -98,7 +137,7 @@ function appendDiff(pre, baseline, content) {
   pre.append(document.createTextNode(diff.suffix));
 }
 
-function renderFinding(finding) {
+function renderFinding(finding, card) {
   const article = document.createElement("article");
   article.className = "finding";
   const head = document.createElement("div");
@@ -106,13 +145,7 @@ function renderFinding(finding) {
   const title = document.createElement("strong");
   title.textContent = `${finding.rel_path} · region ${finding.reading_order} · ${finding.class_name}`;
   head.append(title);
-  const stateClass = String(finding.state).startsWith("agreed")
-    ? "agreed"
-    : String(finding.state).includes("disagreement")
-      ? "disagreement"
-      : String(finding.state) === "manual_check" ? "manual" : "reduced";
-  head.append(badge(evidenceLabel(finding), stateClass));
-  if (finding.resolved) head.append(badge("Resolved", "agreed"));
+  appendFindingBadges(head, finding);
   article.append(head);
 
   const grid = document.createElement("div");
@@ -137,12 +170,19 @@ function renderFinding(finding) {
   variants.className = "variants";
   const draft = document.createElement("textarea");
   draft.className = "draft";
-  draft.value = finding.baseline_content || "";
-  let selectedTaskId = null;
+  const savedDraft = drafts.get(finding.layout_id);
+  draft.value = savedDraft?.content ?? finding.baseline_content ?? "";
+  let selectedTaskId = savedDraft?.sourceTaskId ?? null;
+  let selectedContent = savedDraft?.selectedContent ?? null;
+  function saveDraft() {
+    drafts.set(finding.layout_id, { content: draft.value, sourceTaskId: selectedTaskId, selectedContent });
+  }
+  draft.addEventListener("input", saveDraft);
   for (const group of finding.groups || []) {
     const variant = document.createElement("button");
     variant.type = "button";
     variant.className = "variant";
+    variant.classList.toggle("selected", selectedContent === group.content);
     const labels = document.createElement("span");
     labels.className = "variant-label";
     for (const source of group.sources || []) {
@@ -159,20 +199,23 @@ function renderFinding(finding) {
       variants.querySelectorAll(".variant").forEach((node) => node.classList.remove("selected"));
       variant.classList.add("selected");
       draft.value = group.content || "";
+      selectedContent = group.content;
       const modelSource = (group.sources || []).find((source) => source.kind === "model");
       selectedTaskId = modelSource?.task_id || null;
+      saveDraft();
     });
     variants.append(variant);
   }
   editorPanel.append(variants);
 
-  const errors = (finding.tasks || []).filter((task) => task.error_message);
-  if (errors.length || Number(finding.missing_count || 0) > errors.length) {
+  const tasks = finding.tasks || [];
+  const errors = tasks.filter((task) => task.error_message);
+  const unassigned = Math.max(0, Number(finding.required_count || 0) - tasks.length);
+  if (errors.length || unassigned) {
     const errorList = document.createElement("div");
     errorList.className = "task-errors";
     const messages = errors.map((task) => `${task.model_name}: ${task.status} — ${task.error_message}`);
-    const unseen = Math.max(0, Number(finding.missing_count || 0) - errors.length);
-    if (unseen) messages.push(`${unseen} validator model slot(s) are not configured.`);
+    if (unassigned) messages.push(`${unassigned} validator slot(s) without a model check.`);
     errorList.textContent = messages.join(" · ");
     editorPanel.append(errorList);
   }
@@ -190,13 +233,34 @@ function renderFinding(finding) {
   recheckBtn.type = "button";
   recheckBtn.textContent = "Recheck";
   const waiting = finding.state === "waiting";
-  keepBtn.disabled = waiting;
-  applyBtn.disabled = waiting;
-  recheckBtn.disabled = Boolean(statusPayload.is_running);
-  async function resolve(action) {
-    setBusy(action === "keep" ? keepBtn : applyBtn, true);
+  card.updateActions = () => {
+    const submitting = pendingFindingActions.has(finding.layout_id);
+    keepBtn.disabled = waiting || submitting;
+    applyBtn.disabled = waiting || submitting;
+    recheckBtn.disabled = statusPayload.is_running || submitting;
+  };
+  card.updateActions();
+  async function submit(button, request) {
+    if (button.disabled || pendingFindingActions.has(finding.layout_id)) return;
+    pendingFindingActions.add(finding.layout_id);
+    setBusy(button, true);
+    card.updateActions();
     try {
-      await fetchJson(`/api/ocr-verification/layouts/${finding.layout_id}/resolve`, {
+      await request();
+      drafts.delete(finding.layout_id);
+    } catch (error) {
+      window.alert(error.message);
+      return;
+    } finally {
+      pendingFindingActions.delete(finding.layout_id);
+      setBusy(button, false);
+      card.updateActions();
+    }
+    await refreshAll().catch((error) => window.alert(error.message));
+  }
+  function resolve(action) {
+    return submit(action === "keep" ? keepBtn : applyBtn, () => (
+      fetchJson(`/api/ocr-verification/layouts/${finding.layout_id}/resolve`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -204,28 +268,15 @@ function renderFinding(finding) {
           content: action === "apply" ? draft.value : null,
           source_task_id: action === "apply" ? selectedTaskId : null,
         }),
-      });
-      await refreshAll();
-    } catch (error) {
-      window.alert(error.message);
-    } finally {
-      setBusy(action === "keep" ? keepBtn : applyBtn, false);
-    }
+      })
+    ));
   }
   keepBtn.addEventListener("click", () => resolve("keep"));
   applyBtn.addEventListener("click", () => resolve("apply"));
-  recheckBtn.addEventListener("click", async () => {
-    setBusy(recheckBtn, true);
-    try {
-      await fetchJson(`/api/ocr-verification/layouts/${finding.layout_id}/recheck`, { method: "POST" });
-      await fetchJson("/api/ocr-verification/run", { method: "POST" });
-      await refreshAll();
-    } catch (error) {
-      window.alert(error.message);
-    } finally {
-      setBusy(recheckBtn, false);
-    }
-  });
+  recheckBtn.addEventListener("click", () => submit(recheckBtn, async () => {
+    await fetchJson(`/api/ocr-verification/layouts/${finding.layout_id}/recheck`, { method: "POST" });
+    await fetchJson("/api/ocr-verification/run", { method: "POST" });
+  }));
   actions.append(keepBtn, applyBtn, recheckBtn);
   editorPanel.append(actions);
   grid.append(editorPanel);
@@ -233,7 +284,33 @@ function renderFinding(finding) {
   return article;
 }
 
-function renderFindingSummary(finding) {
+async function loadComparison(card) {
+  const layoutId = card.summary.layout_id;
+  if (card.loading || pendingFindingActions.has(layoutId)) return;
+  card.loading = true;
+  try {
+    const detail = await fetchJson(`/api/ocr-verification/findings/${layoutId}`);
+    if (findingCards.get(layoutId) !== card || pendingFindingActions.has(layoutId)) return;
+    detail.crop_version = card.summary.crop_version;
+    const activeDraft = card.article.querySelector(".draft");
+    const restoreFocus = activeDraft && activeDraft === document.activeElement;
+    const nextArticle = renderFinding(detail, card);
+    card.article.replaceWith(nextArticle);
+    card.article = nextArticle;
+    card.detailVersion = detail.updated_at;
+    if (restoreFocus) {
+      const nextDraft = nextArticle.querySelector(".draft");
+      nextDraft.focus({ preventScroll: true });
+      nextDraft.setSelectionRange(activeDraft.selectionStart, activeDraft.selectionEnd, activeDraft.selectionDirection);
+      nextDraft.scrollTop = activeDraft.scrollTop;
+    }
+  } finally {
+    card.loading = false;
+  }
+}
+
+function renderFindingSummary(finding, card) {
+  card.summaryVersion = finding.updated_at;
   const article = document.createElement("article");
   article.className = "finding finding-summary";
   const head = document.createElement("div");
@@ -241,13 +318,7 @@ function renderFindingSummary(finding) {
   const title = document.createElement("strong");
   title.textContent = `${finding.rel_path} · region ${finding.reading_order} · ${finding.class_name}`;
   head.append(title);
-  const stateClass = String(finding.state).startsWith("agreed")
-    ? "agreed"
-    : String(finding.state).includes("disagreement")
-      ? "disagreement"
-      : String(finding.state) === "manual_check" ? "manual" : "reduced";
-  head.append(badge(evidenceLabel(finding), stateClass));
-  if (finding.resolved) head.append(badge("Resolved", "agreed"));
+  appendFindingBadges(head, finding);
   const openButton = document.createElement("button");
   openButton.type = "button";
   openButton.className = "secondary";
@@ -255,11 +326,10 @@ function renderFindingSummary(finding) {
   openButton.addEventListener("click", async () => {
     setBusy(openButton, true);
     try {
-      const detail = await fetchJson(`/api/ocr-verification/findings/${finding.layout_id}`);
-      detail.crop_version = finding.crop_version;
-      article.replaceWith(renderFinding(detail));
+      await loadComparison(card);
     } catch (error) {
       window.alert(error.message);
+    } finally {
       setBusy(openButton, false);
     }
   });
@@ -268,10 +338,38 @@ function renderFindingSummary(finding) {
   return article;
 }
 
-function renderFindings() {
-  findingsRoot.replaceChildren();
+function renderFindings(findings) {
+  const visibleIds = new Set(findings.map((finding) => finding.layout_id));
+  for (const [id, card] of findingCards) {
+    if (visibleIds.has(id)) continue;
+    card.article.remove();
+    findingCards.delete(id);
+  }
+  let nextNode = findingsRoot.firstChild;
+  for (const finding of findings) {
+    let card = findingCards.get(finding.layout_id);
+    if (!card) {
+      card = { summary: finding };
+      card.article = renderFindingSummary(finding, card);
+      findingCards.set(finding.layout_id, card);
+    } else {
+      card.summary = finding;
+      if (card.detailVersion !== undefined) {
+        if (card.detailVersion !== finding.updated_at) {
+          loadComparison(card).catch((error) => console.error(`Comparison refresh failed: ${error.message}`));
+        }
+      } else if (card.summaryVersion !== finding.updated_at && !card.loading) {
+        const nextArticle = renderFindingSummary(finding, card);
+        if (nextNode === card.article) nextNode = nextArticle;
+        card.article.replaceWith(nextArticle);
+        card.article = nextArticle;
+      }
+    }
+    if (card.article !== nextNode) findingsRoot.insertBefore(card.article, nextNode);
+    nextNode = card.article.nextSibling;
+  }
   empty.hidden = findings.length > 0;
-  for (const finding of findings) findingsRoot.append(renderFindingSummary(finding));
+  renderEmptyState();
   const pageNumber = pageTotal ? Math.floor(pageOffset / pageSize) + 1 : 0;
   const pageCount = pageTotal ? Math.ceil(pageTotal / pageSize) : 0;
   pageLabel.textContent = `${pageNumber} / ${pageCount} · ${pageTotal} findings`;
@@ -280,21 +378,26 @@ function renderFindings() {
 }
 
 async function refreshStatus() {
-  statusPayload = await fetchJson("/api/ocr-verification/status");
+  const version = ++statusRequestVersion;
+  const payload = await fetchJson("/api/ocr-verification/status");
+  if (version !== statusRequestVersion) return;
+  statusPayload = payload;
   renderStatus();
 }
 
 async function refreshFindings() {
+  const version = ++findingsRequestVersion;
   const nextFindings = await fetchJson(
     `/api/ocr-verification/findings?category=${encodeURIComponent(filterSelect.value)}&limit=25&offset=${pageOffset}`,
   );
-  findings = Array.isArray(nextFindings.findings) ? nextFindings.findings : [];
+  if (version !== findingsRequestVersion) return;
+  const findings = Array.isArray(nextFindings.findings) ? nextFindings.findings : [];
   pageTotal = Number(nextFindings.total || 0);
   if (pageOffset >= pageTotal && pageOffset > 0) {
     pageOffset = Math.max(0, Math.floor(Math.max(0, pageTotal - 1) / pageSize) * pageSize);
     return refreshFindings();
   }
-  renderFindings();
+  renderFindings(findings);
 }
 
 async function refreshAll() {
@@ -308,11 +411,12 @@ async function pollStatus() {
   if (statusPollInFlight) return;
   statusPollInFlight = true;
   const wasRunning = Boolean(statusPayload.is_running);
+  const previousRunId = statusPayload.run?.id;
   const wasRecalculating = Boolean(statusPayload.recalculation_running);
   try {
     await refreshStatus();
     if (
-      (wasRunning && !statusPayload.is_running)
+      statusPayload.is_running || wasRunning || previousRunId !== statusPayload.run?.id
       || (wasRecalculating && !statusPayload.recalculation_running)
     ) await refreshFindings();
   } finally {
@@ -322,9 +426,10 @@ async function pollStatus() {
 
 runBtn.addEventListener("click", async () => {
   const endpoint = statusPayload.is_running ? "stop" : "run";
+  const action = endpoint === "run" ? "start" : "stop";
   if (recalculateInFlight || pendingActions.has("stop")) return;
   if (endpoint === "run" && pendingActions.has("start")) return;
-  pendingActions.add(endpoint);
+  pendingActions.add(action);
   renderStatus();
   try {
     await fetchJson(`/api/ocr-verification/${endpoint}`, { method: "POST" });
@@ -332,7 +437,7 @@ runBtn.addEventListener("click", async () => {
   } catch (error) {
     window.alert(error.message);
   } finally {
-    pendingActions.delete(endpoint);
+    pendingActions.delete(action);
     renderStatus();
   }
 });
@@ -362,6 +467,11 @@ filterSelect.addEventListener("change", () => {
   pageOffset = 0;
   refreshFindings().catch((error) => window.alert(error.message));
 });
+showWaitingBtn.addEventListener("click", () => {
+  filterSelect.value = "waiting";
+  pageOffset = 0;
+  refreshFindings().catch((error) => window.alert(error.message));
+});
 pagePrev.addEventListener("click", () => {
   pageOffset = Math.max(0, pageOffset - pageSize);
   refreshFindings().catch((error) => window.alert(error.message));
@@ -373,7 +483,7 @@ pageNext.addEventListener("click", () => {
 });
 
 refreshAll().catch((error) => {
-  progress.textContent = `Unable to load verification: ${error.message}`;
+  progressLabel.textContent = `Unable to load verification: ${error.message}`;
 });
 setInterval(() => {
   pollStatus().catch((error) => console.error(`Verification status refresh failed: ${error.message}`));

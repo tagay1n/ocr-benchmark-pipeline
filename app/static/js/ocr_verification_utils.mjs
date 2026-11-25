@@ -5,7 +5,7 @@ export const ATTENTION_STATES = new Set([
 ]);
 
 export function evidenceLabel(finding) {
-  const state = String(finding?.state || "");
+  const state = String(finding?.evidence_state || finding?.state || "");
   if (state.endsWith("_full")) return "Full evidence";
   if (state.endsWith("_reduced")) return "Reduced evidence";
   if (state === "manual_check") return "Source-only check";
@@ -17,9 +17,51 @@ export function visibleForFilter(finding, filter) {
   if (filter === "all") return true;
   if (filter === "resolved") return Boolean(finding?.resolved);
   if (finding?.resolved) return false;
-  if (filter === "attention") return ATTENTION_STATES.has(String(finding?.state || ""));
+  if (filter === "attention") {
+    return ATTENTION_STATES.has(String(finding?.evidence_state || finding?.state || ""));
+  }
   if (filter === "agreement") return String(finding?.state || "").startsWith("agreed_");
   return String(finding?.state || "") === filter;
+}
+
+export function verificationProgress(run, { recalculating = false } = {}) {
+  if (!run) {
+    return { label: recalculating ? "Recalculating findings…" : "Idle", value: null, max: 0, activity: "" };
+  }
+  if (run.status === "preparing") {
+    return { label: "Preparing model checks…", value: null, max: 0, activity: "" };
+  }
+
+  const completed = Number(run.completed_tasks || 0);
+  const total = Number(run.total_tasks || 0);
+  const activity = run.activity;
+  let activityLabel = "";
+  switch (run.status) {
+    case "running":
+      if (activity?.kind === "checking") {
+        activityLabel = `Checking ${activity.rel_path} · region ${activity.reading_order} · ${activity.model_name}`;
+      } else if (activity?.kind === "waiting") {
+        activityLabel = "Waiting for a model to become available";
+      } else {
+        activityLabel = "Verification running";
+      }
+      break;
+    case "stop_requested":
+      activityLabel = "Stopping verification…";
+      break;
+    case "stopped":
+      activityLabel = "Verification stopped";
+      break;
+    case "quota_exhausted":
+      activityLabel = "Model quota exhausted";
+      break;
+  }
+  return {
+    label: total ? `${completed} / ${total} model checks finished` : "No model checks queued",
+    value: total ? completed : null,
+    max: total,
+    activity: recalculating ? "Recalculating findings…" : activityLabel,
+  };
 }
 
 export function verificationControlState({

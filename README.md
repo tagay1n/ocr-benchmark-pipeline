@@ -67,7 +67,8 @@ Optionally run non-blocking OCR verification after review. It compares each revi
   - Lets the reviewer explicitly keep current text or apply/edit a model variant; verification never changes pipeline or QA status.
   - Reuses completed model outputs for recalculation; bbox, class, orientation, or prompt-version changes require fresh verification extraction.
   - Uses server-filtered pages of 25 compact findings; comparison variants and editor controls load only when a finding is opened.
-  - Polls lightweight run status while verification is active and reloads stored findings when a run or background recalculation finishes.
+  - Refreshes progress and the current findings page about every 2.5 seconds during a run. The progress bar counts successful and unavailable model checks as finished, and the toolbar shows preparation, the current model and region, or a wait for availability.
+  - Keeps existing disagreements in `Needs attention` while more models check the same crop. Open comparisons receive new evidence and preserve draft edits. Keep and Apply become available when the crop's pending checks finish or the run is stopped.
   - Serves bounded region thumbnails with fingerprinted disk/HTTP caching instead of loading full source pages into every finding.
   - Prepares verification tasks in bulk on a background thread; manual finding recalculation is also non-blocking.
 

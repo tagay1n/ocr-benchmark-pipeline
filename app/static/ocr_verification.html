@@ -168,10 +168,22 @@
       .verification-toolbar { position: sticky; top: 0; z-index: 10; }
       .toolbar-row { justify-content: space-between; }
       .filter-control { display: inline-flex; align-items: center; gap: 8px; font-weight: 600; }
-      #progress { margin-left: auto; font-size: 13px; color: var(--muted); }
+      #progress {
+        flex: 0 1 420px;
+        min-width: 0;
+        margin-left: auto;
+        font-size: 13px;
+        color: var(--muted);
+        text-align: right;
+      }
+      #progress-label { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+      #run-progress { width: 100%; height: 9px; margin: 4px 0; accent-color: var(--accent); vertical-align: middle; }
+      #run-progress:not([hidden]), #progress-activity:not([hidden]) { display: block; }
+      #progress-activity { overflow-wrap: anywhere; }
       #counters { margin-top: 10px; font-size: 12px; color: var(--muted); }
       .counter, .badge { border-radius: 999px; padding: 3px 8px; background: #e7e9e7; }
       #empty { padding: 40px; text-align: center; color: var(--muted); }
+      #show-waiting-btn { margin-top: 12px; }
 
       .finding-head { margin-bottom: 12px; }
       .finding-head strong { margin-right: auto; }
@@ -216,7 +228,7 @@
         .nav-icon { width: 18px; height: 18px; }
         .header { align-items: flex-start; padding-left: 56px; }
         .finding-grid { grid-template-columns: 1fr; }
-        #progress { width: 100%; margin-left: 0; }
+        #progress { flex-basis: 100%; margin-left: 0; text-align: left; }
       }
     </style>
   </head>
@@ -252,11 +264,18 @@
                 <option value="all">All</option>
               </select>
             </label>
-            <span id="progress"></span>
+            <div id="progress" role="status">
+              <span id="progress-label"></span>
+              <progress id="run-progress" aria-label="Verification model checks" hidden></progress>
+              <span id="progress-activity" hidden></span>
+            </div>
           </div>
           <div id="counters"></div>
         </section>
-        <div id="empty" hidden>No verification findings in this view.</div>
+        <div id="empty" hidden>
+          <div id="empty-message">No verification findings in this view.</div>
+          <button id="show-waiting-btn" class="secondary" type="button" hidden>View waiting findings</button>
+        </div>
         <div id="findings"></div>
         <nav class="pager" aria-label="Verification findings pages">
           <button id="page-prev" class="secondary" type="button">Previous</button>

@@ -14,6 +14,7 @@ from typing import Any
 
 from PIL import Image
 from sqlalchemy import delete, func, select
+from sqlalchemy.orm import Session
 
 from .config import settings
 from .db import get_session
@@ -61,6 +62,7 @@ _ACTIVE_TASK_STATUSES = frozenset({"pending", "waiting"})
 _TERMINAL_TASK_STATUSES = frozenset({"succeeded", "unavailable"})
 _WORKER_LOCK = Lock()
 _WORKER_THREAD: Thread | None = None
+_WORKER_ACTIVITY: tuple[int, int | None] | None = None
 _PREPARATION_THREAD: Thread | None = None
 _RECALCULATION_THREAD: Thread | None = None
 _EXTRACTION_CROP_CACHE: OrderedDict[tuple, bytes] = OrderedDict()
@@ -286,9 +288,8 @@ def _upsert_current_tasks(
     *,
     rows: list[tuple[Page, Layout, OcrOutput]] | None = None,
     page_contexts: dict[int, list[dict[str, Any]]] | None = None,
-) -> tuple[int, set[int]]:
+) -> set[int]:
     now = _utc_now()
-    task_count = 0
     affected_layout_ids: set[int] = set()
     eligible_rows = _eligible_rows() if rows is None else rows
     contexts = _page_layout_contexts(eligible_rows) if page_contexts is None else page_contexts
@@ -345,18 +346,15 @@ def _upsert_current_tasks(
                     finished_at=None,
                 )
                 session.add(task)
-                task_count += 1
             elif str(task.status) in {"pending", "waiting"}:
                 task.run_id = run_id
                 # Preserve cooldowns and retry age across manual resumes.
-                task_count += 1
             elif (
                 _is_schema_rejected_task(task)
                 and model_name in context["validator_models"]
             ):
                 _reactivate_schema_rejected_task(task, run_id, now)
-                task_count += 1
-    return task_count, affected_layout_ids
+    return affected_layout_ids
 
 
 def _schedule_replacements(
@@ -445,7 +443,6 @@ def _schedule_replacements(
             if run is not None:
                 run.total_tasks = int(run.total_tasks) + created
                 run.updated_at = now
-    refresh_finding(int(layout_id), page_layout_context=page_layout_context)
     return created
 
 
@@ -661,6 +658,7 @@ def _finding_to_dict(
     layout: Layout,
     tasks: list[OcrVerificationTask],
 ) -> dict[str, Any]:
+    groups = _json_loads(finding.groups_json, [])
     return {
         "layout_id": int(finding.layout_id),
         "page_id": int(finding.page_id),
@@ -674,10 +672,11 @@ def _finding_to_dict(
             "y2": float(layout.y2),
         },
         "state": str(finding.state),
+        "evidence_state": _evidence_state(finding, has_disagreement=len(groups) > 1),
         "resolved": bool(finding.resolved),
         "baseline_content": str(finding.baseline_content),
         "source_model": str(finding.source_model),
-        "groups": _json_loads(finding.groups_json, []),
+        "groups": groups,
         "responded_count": int(finding.responded_count),
         "required_count": int(finding.required_count),
         "missing_count": max(0, int(finding.required_count) - int(finding.responded_count)),
@@ -697,11 +696,18 @@ def _finding_to_dict(
     }
 
 
+def _evidence_state(finding: OcrVerificationFinding, *, has_disagreement: bool) -> str:
+    if finding.state == "waiting" and has_disagreement:
+        return "disagreement_full" if finding.responded_count >= finding.required_count else "disagreement_reduced"
+    return str(finding.state)
+
+
 def _finding_summary(
     finding: OcrVerificationFinding,
     *,
     page: Page,
     layout: Layout,
+    has_disagreement: bool,
 ) -> dict[str, Any]:
     return {
         "layout_id": int(finding.layout_id),
@@ -710,6 +716,7 @@ def _finding_summary(
         "class_name": str(layout.class_name),
         "reading_order": int(layout.reading_order),
         "state": str(finding.state),
+        "evidence_state": _evidence_state(finding, has_disagreement=has_disagreement),
         "resolved": bool(finding.resolved),
         "source_model": str(finding.source_model),
         "responded_count": int(finding.responded_count),
@@ -726,6 +733,7 @@ def _apply_finding_filters(
     category: str | None,
     state: str | None,
     resolved: bool | None,
+    has_disagreement: Any,
 ) -> Any:
     normalized_category = str(category or "").strip().lower()
     normalized_state = str(state or "").strip().lower()
@@ -739,6 +747,7 @@ def _apply_finding_filters(
                     OcrVerificationFinding.state.in_(
                         ("disagreement_full", "disagreement_reduced", "manual_check")
                     )
+                    | ((OcrVerificationFinding.state == "waiting") & has_disagreement)
                 )
             elif normalized_category == "agreement":
                 query = query.where(OcrVerificationFinding.state.like("agreed_%"))
@@ -762,8 +771,9 @@ def list_findings(
     normalized_limit = max(1, min(100, int(limit)))
     normalized_offset = max(0, int(offset))
     with get_session() as session:
+        has_disagreement = func.json_array_length(OcrVerificationFinding.groups_json) > 1
         query = (
-            select(OcrVerificationFinding, Page, Layout)
+            select(OcrVerificationFinding, Page, Layout, has_disagreement)
             .join(Page, Page.id == OcrVerificationFinding.page_id)
             .join(Layout, Layout.id == OcrVerificationFinding.layout_id)
         )
@@ -772,18 +782,19 @@ def list_findings(
             category=category,
             state=state,
             resolved=resolved,
+            has_disagreement=has_disagreement,
         )
         total = session.execute(
             select(func.count()).select_from(query.order_by(None).subquery())
         ).scalar_one()
         rows = session.execute(
-            query.order_by(Page.id.asc(), Layout.reading_order.asc())
+            query.order_by(Page.id.asc(), Layout.reading_order.asc(), Layout.id.asc())
             .offset(normalized_offset)
             .limit(normalized_limit)
         ).all()
         output = [
-            _finding_summary(finding, page=page, layout=layout)
-            for finding, page, layout in rows
+            _finding_summary(finding, page=page, layout=layout, has_disagreement=bool(disagreement))
+            for finding, page, layout, disagreement in rows
         ]
         return {
             "count": len(output),
@@ -981,9 +992,9 @@ def _persist_task_error(
                     int(run.completed_tasks) + 1,
                 )
                 run.updated_at = now
-    refresh_finding(layout_id)
     if run_id is not None:
         _schedule_replacements(layout_id, run_id)
+    refresh_finding(layout_id)
 
 
 def _defer_model_for_daily_quota(task_id: int, *, error: str) -> None:
@@ -1298,25 +1309,23 @@ def _all_active_models_out_of_keys(run_id: int) -> bool:
     )
 
 
+def _run_task_counts(session: Session, run_id: int) -> tuple[int, int]:
+    total, completed = session.execute(
+        select(
+            func.count(),
+            func.count().filter(OcrVerificationTask.status.in_(_TERMINAL_TASK_STATUSES)),
+        ).where(OcrVerificationTask.run_id == int(run_id))
+    ).one()
+    return int(total), int(completed)
+
+
 def _finish_run(run_id: int, *, stopped: bool, status: str | None = None) -> None:
     now = _utc_now()
     with get_session() as session:
         run = session.get(OcrVerificationRun, int(run_id))
         if run is None:
             return
-        task_total = session.execute(
-            select(func.count(OcrVerificationTask.id)).where(
-                OcrVerificationTask.run_id == int(run_id)
-            )
-        ).scalar_one()
-        completed = session.execute(
-            select(func.count(OcrVerificationTask.id)).where(
-                OcrVerificationTask.run_id == int(run_id),
-                OcrVerificationTask.status.in_(("succeeded", "unavailable")),
-            )
-        ).scalar_one()
-        run.total_tasks = int(task_total or 0)
-        run.completed_tasks = int(completed or 0)
+        run.total_tasks, run.completed_tasks = _run_task_counts(session, run_id)
         run.status = status or ("stopped" if stopped else "completed")
         run.updated_at = now
         run.finished_at = now
@@ -1327,7 +1336,7 @@ def _finish_run(run_id: int, *, stopped: bool, status: str | None = None) -> Non
 
 
 def _worker_loop(run_id: int) -> None:
-    global _WORKER_THREAD
+    global _WORKER_ACTIVITY, _WORKER_THREAD
     try:
         while True:
             with get_session() as session:
@@ -1339,10 +1348,15 @@ def _worker_loop(run_id: int) -> None:
                     return
             task_id = _claim_ready_task(run_id)
             if task_id is not None:
+                with _WORKER_LOCK:
+                    _WORKER_ACTIVITY = (run_id, task_id)
                 try:
                     _execute_task(task_id)
                 except Exception as error:
                     _persist_task_error(task_id, error=str(error), transient=False)
+                finally:
+                    with _WORKER_LOCK:
+                        _WORKER_ACTIVITY = None
                 continue
             if not _has_active_tasks(run_id):
                 _finish_run(run_id, stopped=False)
@@ -1350,9 +1364,12 @@ def _worker_loop(run_id: int) -> None:
             if _all_active_models_out_of_keys(run_id):
                 _finish_run(run_id, stopped=False, status="quota_exhausted")
                 return
+            with _WORKER_LOCK:
+                _WORKER_ACTIVITY = (run_id, None)
             time.sleep(1.0)
     finally:
         with _WORKER_LOCK:
+            _WORKER_ACTIVITY = None
             _WORKER_THREAD = None
 
 
@@ -1380,7 +1397,7 @@ def _prepare_run(run_id: int) -> dict[str, Any]:
         int(layout.id): int(page.id)
         for page, layout, _output in eligible_rows
     }
-    total_tasks, layout_ids = _upsert_current_tasks(
+    layout_ids = _upsert_current_tasks(
         run_id,
         rows=eligible_rows,
         page_contexts=page_contexts,
@@ -1389,36 +1406,35 @@ def _prepare_run(run_id: int) -> dict[str, Any]:
     # worker claims anything. Resolved crops and those with enough successes
     # do not receive replacement work.
     for layout_id in sorted(layout_ids):
-        total_tasks += _schedule_replacements(
+        page_context = page_contexts[page_id_by_layout_id[layout_id]]
+        _schedule_replacements(
             layout_id,
             run_id,
-            page_layout_context=page_contexts[page_id_by_layout_id[layout_id]],
+            page_layout_context=page_context,
         )
+        refresh_finding(layout_id, page_layout_context=page_context)
     stopped = False
     with get_session() as session:
         run = session.get(OcrVerificationRun, run_id)
         if run is None:
             return {"started": False, "run_id": run_id, "reason": "missing_run"}
-        run.total_tasks = int(total_tasks)
+        total_tasks, completed_tasks = _run_task_counts(session, run_id)
+        run.total_tasks = total_tasks
+        run.completed_tasks = completed_tasks
         run.updated_at = _utc_now()
         stopped = bool(run.stop_requested)
         if stopped:
             run.status = "stop_requested"
-        elif total_tasks == 0:
+        elif total_tasks == completed_tasks:
             run.status = "completed"
             run.finished_at = _utc_now()
         else:
             run.status = "running"
-    for layout_id in sorted(layout_ids):
-        refresh_finding(
-            layout_id,
-            page_layout_context=page_contexts[page_id_by_layout_id[layout_id]],
-        )
     if stopped:
         _finish_run(run_id, stopped=True)
-    elif total_tasks > 0:
+    elif total_tasks > completed_tasks:
         _ensure_worker(run_id)
-    return {"started": total_tasks > 0, "run_id": run_id, "total_tasks": total_tasks}
+    return {"started": total_tasks > completed_tasks, "run_id": run_id, "total_tasks": total_tasks}
 
 
 def _preparation_loop(run_id: int) -> None:
@@ -1523,8 +1539,29 @@ def recover_verification_after_restart() -> dict[str, Any]:
     return {"recovered_runs": recovered, "recalculation": recalculation}
 
 
+def _verification_activity(session: Session, task_id: int | None) -> dict[str, Any] | None:
+    if task_id is None:
+        return {"kind": "waiting"}
+    task_context = session.execute(
+        select(OcrVerificationTask.model_name, Page.rel_path, Layout.reading_order)
+        .join(Page, Page.id == OcrVerificationTask.page_id)
+        .join(Layout, Layout.id == OcrVerificationTask.layout_id)
+        .where(OcrVerificationTask.id == task_id)
+    ).one_or_none()
+    if task_context is None:
+        return None
+    model_name, rel_path, reading_order = task_context
+    return {
+        "kind": "checking",
+        "model_name": model_name,
+        "rel_path": rel_path,
+        "reading_order": reading_order,
+    }
+
+
 def verification_status() -> dict[str, Any]:
     with _WORKER_LOCK:
+        worker_activity = _WORKER_ACTIVITY
         recalculation_running = (
             _RECALCULATION_THREAD is not None and _RECALCULATION_THREAD.is_alive()
         )
@@ -1547,8 +1584,12 @@ def verification_status() -> dict[str, Any]:
                 "run": None,
                 "counters": counters,
             }
+        is_running = str(run.status) in _ACTIVE_RUN_STATUSES
+        activity = None
+        if is_running and worker_activity is not None and worker_activity[0] == run.id:
+            activity = _verification_activity(session, worker_activity[1])
         return {
-            "is_running": str(run.status) in _ACTIVE_RUN_STATUSES,
+            "is_running": is_running,
             "recalculation_running": recalculation_running,
             "run": {
                 "id": int(run.id),
@@ -1556,6 +1597,7 @@ def verification_status() -> dict[str, Any]:
                 "stop_requested": bool(run.stop_requested),
                 "total_tasks": int(run.total_tasks),
                 "completed_tasks": int(run.completed_tasks),
+                "activity": activity,
                 "config": _json_loads(run.config_json, {}),
             },
             "counters": counters,

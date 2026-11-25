@@ -325,6 +325,8 @@ class OcrVerificationTests(unittest.TestCase):
             ocr_verification.request_verification_stop()
             resumed = ocr_verification.start_verification()
             self.assertTrue(resumed["started"])
+            progress = ocr_verification.verification_status()["run"]
+            self.assertEqual((progress["completed_tasks"], progress["total_tasks"]), (1, 3))
             self.assertEqual(
                 [(row.model_name, row.status) for row in self._tasks()],
                 [("validator-a", "unavailable"), ("validator-b", "unavailable"), ("fallback-a", "pending"), ("fallback-b", "pending")],
@@ -443,6 +445,32 @@ class OcrVerificationTests(unittest.TestCase):
         self.assertEqual(empty["total"], 0)
         self.assertEqual(empty["findings"], [])
 
+    def test_attention_keeps_disagreements_available_while_more_models_are_queued(self) -> None:
+        ocr_verification.start_verification()
+        first, second = self._tasks()
+        with patch.object(ocr_verification, "gemini_generate_content", return_value="Different text"):
+            ocr_verification._execute_task(first.id)
+
+        for _ in range(2):
+            summary = ocr_verification.list_findings(category="attention", limit=1)
+            self.assertEqual(summary["total"], 1)
+            self.assertEqual(summary["findings"][0]["state"], "waiting")
+            self.assertEqual(summary["findings"][0]["evidence_state"], "disagreement_reduced")
+            detail = ocr_verification.get_finding_detail(self.layout_id)
+            self.assertEqual(detail["evidence_state"], "disagreement_reduced")
+            self.assertEqual(ocr_verification.list_findings(category="waiting")["total"], 1)
+            with self.assertRaisesRegex(ValueError, "wait for active model requests"):
+                ocr_verification.resolve_finding(self.layout_id, action="keep")
+            ocr_verification.request_verification_stop()
+            ocr_verification.start_verification()
+
+        with patch.object(ocr_verification, "gemini_generate_content", return_value="Reviewed text"):
+            ocr_verification._execute_task(second.id)
+        self.assertEqual(
+            ocr_verification.list_findings(category="attention")["findings"][0]["state"],
+            "disagreement_full",
+        )
+
     def test_finding_detail_contains_variants_and_tasks(self) -> None:
         ocr_verification.start_verification()
 
@@ -517,6 +545,42 @@ class OcrVerificationTests(unittest.TestCase):
 
         self.assertEqual(status["run"]["total_tasks"], 11)
         self.assertEqual(status["run"]["completed_tasks"], 7)
+
+    def test_worker_reports_current_check_live_progress_and_waiting(self) -> None:
+        run_id = ocr_verification.start_verification()["run_id"]
+        first, second = self._tasks()
+        with db.get_session() as session:
+            queued = session.get(main.OcrVerificationTask, second.id)
+            queued.status = "waiting"
+            queued.next_retry_at = "2999-01-01T00:00:00+00:00"
+
+        def generate(*args, **kwargs):
+            status = ocr_verification.verification_status()["run"]
+            self.assertEqual(status["completed_tasks"], 0)
+            self.assertEqual(status["activity"], {
+                "kind": "checking",
+                "model_name": first.model_name,
+                "rel_path": "page.png",
+                "reading_order": 1,
+            })
+            return "Reviewed text"
+
+        def check_cooldown(_seconds):
+            status = ocr_verification.verification_status()["run"]
+            self.assertEqual(status["activity"], {"kind": "waiting"})
+            self.assertEqual((status["completed_tasks"], status["total_tasks"]), (1, 2))
+            ocr_verification.request_verification_stop()
+
+        with patch.object(
+            ocr_verification, "gemini_generate_content", side_effect=generate
+        ) as client, patch.object(ocr_verification.time, "sleep", side_effect=check_cooldown):
+            ocr_verification._worker_loop(run_id)
+
+        client.assert_called_once()
+        status = ocr_verification.verification_status()["run"]
+        self.assertIsNone(status["activity"])
+        self.assertEqual((status["completed_tasks"], status["total_tasks"]), (1, 2))
+        self.assertEqual(self._tasks()[1].status, "waiting")
 
     def test_start_reuses_page_layout_context_for_regions_on_same_page(self) -> None:
         now = main._utc_now()

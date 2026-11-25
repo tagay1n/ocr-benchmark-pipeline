@@ -5,6 +5,7 @@ import {
   compactDiff,
   evidenceLabel,
   verificationControlState,
+  verificationProgress,
   visibleForFilter,
 } from "../app/static/js/ocr_verification_utils.mjs";
 
@@ -19,6 +20,33 @@ test("attention filter includes disagreements and manual checks but not agreemen
   assert.equal(visibleForFilter({ state: "manual_check", resolved: false }, "attention"), true);
   assert.equal(visibleForFilter({ state: "agreed_reduced", resolved: false }, "attention"), false);
   assert.equal(visibleForFilter({ state: "manual_check", resolved: true }, "attention"), false);
+});
+
+test("attention includes a disagreement while another model is still queued", () => {
+  const finding = { state: "waiting", evidence_state: "disagreement_reduced", resolved: false };
+  assert.equal(visibleForFilter(finding, "attention"), true);
+  assert.equal(visibleForFilter(finding, "waiting"), true);
+  assert.equal(evidenceLabel(finding), "Reduced evidence");
+});
+
+test("verification progress distinguishes preparation, active checks, and retry waits", () => {
+  const preparing = verificationProgress({ status: "preparing", completed_tasks: 0, total_tasks: 0 });
+  assert.equal(preparing.value, null);
+  assert.equal(preparing.label, "Preparing model checks…");
+  const run = { status: "running", completed_tasks: 1, total_tasks: 20 };
+  assert.deepEqual(verificationProgress({
+    ...run,
+    activity: { kind: "checking", model_name: "validator-a", rel_path: "page.png", reading_order: 2 },
+  }), {
+    label: "1 / 20 model checks finished",
+    value: 1,
+    max: 20,
+    activity: "Checking page.png · region 2 · validator-a",
+  });
+  assert.equal(verificationProgress({
+    ...run, activity: { kind: "waiting" },
+  }).activity, "Waiting for a model to become available");
+  assert.equal(verificationProgress({ ...run, status: "quota_exhausted" }).activity, "Model quota exhausted");
 });
 
 test("compact diff isolates a fabricated suffix", () => {
