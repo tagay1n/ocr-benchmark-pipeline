@@ -398,12 +398,16 @@ def _migrate_sqlite_ocr_outputs_status_columns(engine: Engine) -> None:
             connection.commit()
 
 
-def _migrate_sqlite_verification_indexes(engine: Engine) -> None:
+def _migrate_sqlite_verification_tasks(engine: Engine) -> None:
     if engine.dialect.name != "sqlite":
         return
     with engine.connect() as connection:
         if not _sqlite_table_exists(connection, "ocr_verification_tasks"):
             return
+        if not _sqlite_table_has_column(connection, "ocr_verification_tasks", "base_fingerprint"):
+            connection.exec_driver_sql(
+                "ALTER TABLE ocr_verification_tasks ADD COLUMN base_fingerprint VARCHAR;"
+            )
         connection.exec_driver_sql(
             "CREATE INDEX IF NOT EXISTS idx_ocr_verification_tasks_run_status "
             "ON ocr_verification_tasks (run_id, status);"
@@ -420,6 +424,6 @@ def init_db() -> None:
     _migrate_sqlite_pages_layout_order_mode_column(engine)
     _migrate_sqlite_pages_qa_status_columns(engine)
     _migrate_sqlite_ocr_outputs_status_columns(engine)
-    _migrate_sqlite_verification_indexes(engine)
+    _migrate_sqlite_verification_tasks(engine)
     # Ensure metadata-defined indexes/constraints are present after migrations.
     Base.metadata.create_all(bind=engine)

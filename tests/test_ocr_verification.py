@@ -70,14 +70,14 @@ class OcrVerificationTests(unittest.TestCase):
         self.stack.close()
         self.temp_dir.cleanup()
 
-    def _create_reviewed_region(self) -> tuple[int, int]:
-        image_path = self.settings.source_dir / "page.png"
+    def _create_reviewed_region(self, filename: str = "page.png") -> tuple[int, int]:
+        image_path = self.settings.source_dir / filename
         Image.new("RGB", (240, 120), "white").save(image_path)
         now = main._utc_now()
         with db.get_session() as session:
             page = main.Page(
-                rel_path="page.png",
-                file_hash="file-hash",
+                rel_path=filename,
+                file_hash=f"file-hash-{filename}",
                 status="ocr_reviewed",
                 layout_order_mode="auto",
                 qa_bbox_status="reviewed",
@@ -665,7 +665,7 @@ class OcrVerificationTests(unittest.TestCase):
         finding = ocr_verification.refresh_finding(self.layout_id)
         self.assertEqual(finding["state"], "waiting")
 
-    def test_scheduler_finishes_untouched_pass_before_retries(self) -> None:
+    def test_scheduler_prefers_ready_untouched_checks_and_skips_cooldowns(self) -> None:
         run_id = int(ocr_verification.start_verification()["run_id"])
         older, fresh = self._tasks()
         for counter in ("attempts", "transient_count"):
@@ -682,7 +682,7 @@ class OcrVerificationTests(unittest.TestCase):
                     row.status = "waiting"
                     row.error_message = "Shared model cooldown"
                     row.next_retry_at = "2999-01-01T00:00:00+00:00"
-                self.assertIsNone(ocr_verification._claim_ready_task(run_id))
+                self.assertEqual(ocr_verification._claim_ready_task(run_id), older.id)
                 with db.get_session() as session:
                     row = session.get(main.OcrVerificationTask, fresh.id)
                     row.next_retry_at = None
@@ -694,6 +694,69 @@ class OcrVerificationTests(unittest.TestCase):
             session.get(main.OcrVerificationTask, fresh.id).status = "pending"
             session.get(main.OcrVerificationTask, fresh.id).attempts = 1
         self.assertIsNotNone(ocr_verification._claim_ready_task(run_id))
+
+    def test_resume_processes_new_layouts_before_partial_and_failed_layouts(self) -> None:
+        _, partial_layout_id = self._create_reviewed_region("partial.png")
+        ocr_verification.start_verification()
+        failed, sibling, completed, remaining = self._tasks()
+        with patch.object(ocr_verification, "gemini_generate_content", side_effect=RuntimeError("Invalid JSON")):
+            self.assertEqual(ocr_verification._execute_task(failed.id), "failed_attempt")
+        with patch.object(ocr_verification, "gemini_generate_content", return_value="Reviewed text"):
+            self.assertEqual(ocr_verification._execute_task(completed.id), "succeeded")
+        ocr_verification.request_verification_stop()
+        with db.get_session() as session:
+            for task in session.scalars(select(main.OcrVerificationTask)):
+                task.base_fingerprint = None  # Simulate tasks created before the schema upgrade.
+        _, new_layout_id = self._create_reviewed_region("new.png")
+
+        run_id = ocr_verification.start_verification()["run_id"]
+        new_tasks = [task.id for task in self._tasks() if task.layout_id == new_layout_id]
+        self.assertEqual(remaining.layout_id, partial_layout_id)
+        with patch.object(ocr_verification, "gemini_generate_content", return_value="Reviewed text"), patch.object(
+            ocr_verification, "_execute_task", wraps=ocr_verification._execute_task
+        ) as execute:
+            ocr_verification._worker_loop(run_id)
+
+        self.assertEqual(
+            [call.args[0] for call in execute.call_args_list],
+            [*new_tasks, remaining.id, sibling.id, failed.id],
+        )
+        run = ocr_verification.verification_status()["run"]
+        self.assertEqual((run["status"], run["completed_tasks"], run["total_tasks"]), ("completed", 5, 5))
+
+    def test_resume_queues_fallback_after_fresh_layouts_and_ignores_stale_failures(self) -> None:
+        verification_settings = replace(self.settings, ocr_verification_fallback_models=("fallback",))
+        _, stale_layout_id = self._create_reviewed_region("changed.png")
+        with patch.object(ocr_verification, "settings", verification_settings):
+            ocr_verification.start_verification()
+            failed, sibling, stale, _ = self._tasks()
+            with patch.object(ocr_verification, "gemini_generate_content", side_effect=RuntimeError("HTTP 400")):
+                self.assertEqual(ocr_verification._execute_task(failed.id), "failed_attempt")
+                self.assertEqual(ocr_verification._execute_task(stale.id), "failed_attempt")
+            fallback = self._tasks()[-2]
+            self.assertEqual((fallback.layout_id, fallback.model_name), (self.layout_id, "fallback"))
+            ocr_verification.request_verification_stop()
+            with db.get_session() as session:
+                session.get(main.Layout, stale_layout_id).x1 = 0.2
+            run_id = ocr_verification.start_verification()["run_id"]
+            fresh = [task.id for task in self._tasks() if task.layout_id == stale_layout_id and task.run_id == run_id]
+            self.assertEqual(len(fresh), 2)
+
+            with patch.object(ocr_verification, "gemini_generate_content", return_value="Reviewed text"), patch.object(
+                ocr_verification, "_execute_task", wraps=ocr_verification._execute_task
+            ) as execute:
+                ocr_verification._worker_loop(run_id)
+
+        self.assertEqual([call.args[0] for call in execute.call_args_list], [*fresh, sibling.id, fallback.id])
+
+    def test_scheduler_skips_daily_blocked_untouched_checks_before_considering_retries(self) -> None:
+        run_id = ocr_verification.start_verification()["run_id"]
+        retry, untouched = self._tasks()
+        with db.get_session() as session:
+            session.get(main.OcrVerificationTask, retry.id).attempts = 1
+        ocr_extract._save_usage_state(list(self.settings.gemini_keys), model_name=untouched.model_name)
+
+        self.assertEqual(ocr_verification._claim_ready_task(run_id), retry.id)
 
     def test_scheduler_retires_removed_model_without_calling_it_or_delaying_available_work(self) -> None:
         old = replace(self.settings, ocr_verification_models=("gemini-3.7-flash", "validator-a"),

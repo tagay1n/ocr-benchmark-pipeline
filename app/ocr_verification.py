@@ -13,8 +13,8 @@ import time
 from typing import Any
 
 from PIL import Image
-from sqlalchemy import delete, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import case, delete, func, select
+from sqlalchemy.orm import Session, aliased
 
 from .config import settings
 from .db import get_session
@@ -290,7 +290,7 @@ def _upsert_current_tasks(
     page_contexts: dict[int, list[dict[str, Any]]] | None = None,
 ) -> set[int]:
     now = _utc_now()
-    affected_layout_ids: set[int] = set()
+    base_fingerprints: dict[int, str] = {}
     eligible_rows = _eligible_rows() if rows is None else rows
     contexts = _page_layout_contexts(eligible_rows) if page_contexts is None else page_contexts
     prepared: list[tuple[Page, Layout, dict[str, Any], str, str]] = []
@@ -301,12 +301,13 @@ def _upsert_current_tasks(
             output,
             page_layout_context=contexts[int(page.id)],
         )
-        affected_layout_ids.add(int(layout.id))
+        base_fingerprint = str(context["base_fingerprint"])
+        base_fingerprints[int(layout.id)] = base_fingerprint
         for model_name in context["validator_models"]:
-            fingerprint = _task_fingerprint(str(context["base_fingerprint"]), model_name)
+            fingerprint = _task_fingerprint(base_fingerprint, model_name)
             prepared.append((page, layout, context, model_name, fingerprint))
 
-    layout_ids = sorted(affected_layout_ids)
+    layout_ids = sorted(base_fingerprints)
     with get_session() as session:
         existing_tasks = session.execute(
             select(OcrVerificationTask).where(OcrVerificationTask.layout_id.in_(layout_ids))
@@ -315,6 +316,14 @@ def _upsert_current_tasks(
             (int(task.layout_id), str(task.model_name), str(task.evidence_fingerprint)): task
             for task in existing_tasks
         }
+        # Older rows have only the model-specific fingerprint. Link matching
+        # history to the current crop without carrying over stale evidence.
+        for task in existing_tasks:
+            base_fingerprint = base_fingerprints[int(task.layout_id)]
+            if task.base_fingerprint is None and task.evidence_fingerprint == _task_fingerprint(
+                base_fingerprint, str(task.model_name)
+            ):
+                task.base_fingerprint = base_fingerprint
         findings = {
             int(finding.layout_id): finding
             for finding in session.scalars(
@@ -332,6 +341,7 @@ def _upsert_current_tasks(
                     layout_id=int(layout.id),
                     model_name=model_name,
                     evidence_fingerprint=fingerprint,
+                    base_fingerprint=str(context["base_fingerprint"]),
                     prompt_hash=str(context["prompt_hash"]),
                     prompt_version=int(settings.ocr_verification_prompt_version),
                     status="pending",
@@ -354,7 +364,7 @@ def _upsert_current_tasks(
                 and model_name in context["validator_models"]
             ):
                 _reactivate_schema_rejected_task(task, run_id, now)
-    return affected_layout_ids
+    return set(base_fingerprints)
 
 
 def _schedule_replacements(
@@ -381,9 +391,8 @@ def _schedule_replacements(
         if _has_current_resolution(session.get(OcrVerificationFinding, int(layout_id)), context):
             return 0
         candidates = tuple(context["validator_candidates"])
-        fingerprints = {
-            _task_fingerprint(str(context["base_fingerprint"]), model) for model in candidates
-        }
+        base_fingerprint = str(context["base_fingerprint"])
+        fingerprints = {_task_fingerprint(base_fingerprint, model) for model in candidates}
         tasks = session.execute(
             select(OcrVerificationTask).where(
                 OcrVerificationTask.layout_id == int(layout_id),
@@ -400,7 +409,9 @@ def _schedule_replacements(
                 task.finished_at = now
                 task.updated_at = now
         succeeded_models = {str(task.model_name) for task in tasks if str(task.status) == "succeeded"}
-        active_count = sum(1 for task in tasks if str(task.status) in _ACTIVE_TASK_STATUSES)
+        active_count = sum(
+            1 for task in tasks if str(task.status) in _ACTIVE_TASK_STATUSES and task.run_id == run_id
+        )
         released_slots = sum(1 for task in tasks if str(task.status) == "unavailable")
         required = max(1, int(settings.ocr_verification_total_models) - 1)
         needed = max(0, required - len(succeeded_models) - active_count)
@@ -409,41 +420,42 @@ def _schedule_replacements(
         # released validator slot, not initial work.
         if released_slots == 0:
             needed = 0
-        used_models = {str(task.model_name) for task in tasks}
-        created = 0
+        scheduled = 0
         for model_name in candidates:
             if needed <= 0:
                 break
             existing = tasks_by_model.get(model_name)
-            if existing is not None and _is_schema_rejected_task(existing) and run_id is not None:
-                _reactivate_schema_rejected_task(existing, int(run_id), now)
-                needed -= 1
-                created += 1
+            if existing is None:
+                session.add(OcrVerificationTask(
+                    run_id=run_id,
+                    page_id=int(page.id),
+                    layout_id=int(layout_id),
+                    model_name=model_name,
+                    evidence_fingerprint=_task_fingerprint(base_fingerprint, model_name),
+                    base_fingerprint=base_fingerprint,
+                    prompt_hash=str(context["prompt_hash"]),
+                    prompt_version=int(settings.ocr_verification_prompt_version),
+                    status="pending", attempts=0, transient_count=0, next_retry_at=None,
+                    content=None, key_alias=None, error_message=None,
+                    created_at=now, updated_at=now, finished_at=None,
+                ))
+            elif run_id is not None and _is_schema_rejected_task(existing):
+                _reactivate_schema_rejected_task(existing, run_id, now)
+            elif (
+                run_id is not None and existing.run_id != run_id
+                and str(existing.status) in _ACTIVE_TASK_STATUSES
+            ):
+                existing.run_id = run_id
+            else:
                 continue
-            if model_name in used_models:
-                continue
-            task = OcrVerificationTask(
-                run_id=run_id,
-                page_id=int(page.id),
-                layout_id=int(layout.id),
-                model_name=model_name,
-                evidence_fingerprint=_task_fingerprint(str(context["base_fingerprint"]), model_name),
-                prompt_hash=str(context["prompt_hash"]),
-                prompt_version=int(settings.ocr_verification_prompt_version),
-                status="pending", attempts=0, transient_count=0, next_retry_at=None,
-                content=None, key_alias=None, error_message=None,
-                created_at=now, updated_at=now, finished_at=None,
-            )
-            session.add(task)
-            used_models.add(model_name)
             needed -= 1
-            created += 1
-        if created and run_id is not None:
+            scheduled += 1
+        if scheduled and run_id is not None:
             run = session.get(OcrVerificationRun, int(run_id))
             if run is not None:
-                run.total_tasks = int(run.total_tasks) + created
+                run.total_tasks = int(run.total_tasks) + scheduled
                 run.updated_at = now
-    return created
+    return scheduled
 
 
 def _comparison_groups(
@@ -1248,32 +1260,34 @@ def _claim_ready_task(run_id: int) -> int | None:
             model for model in model_names
             if key_ids and key_ids.issubset(set(_load_usage_state(model_name=model)))
         ]
-        active = select(OcrVerificationTask).where(
-            OcrVerificationTask.run_id == int(run_id),
-            OcrVerificationTask.status.in_(tuple(_ACTIVE_TASK_STATUSES)),
+        history = aliased(OcrVerificationTask)
+        layout_history = select(history.id).where(
+            history.layout_id == OcrVerificationTask.layout_id,
+            history.base_fingerprint == OcrVerificationTask.base_fingerprint,
         )
-        untouched = active.where(
-            OcrVerificationTask.attempts == 0,
-            OcrVerificationTask.transient_count == 0,
-        )
-        # Include quota-blocked checks when deciding whether the first pass
-        # is finished; retries must never overtake untouched work.
-        if session.scalar(select(untouched.exists())):
-            candidates = untouched.order_by(OcrVerificationTask.id.asc())
-        else:
-            candidates = active.order_by(
-                (OcrVerificationTask.attempts + OcrVerificationTask.transient_count).asc(),
-                OcrVerificationTask.updated_at.asc(),
-                OcrVerificationTask.id.asc(),
-            )
-        task = session.execute(
-            candidates.where(
+        failed = layout_history.where((history.attempts > 0) | (history.transient_count > 0)).exists()
+        # Keep a newly started layout ahead of prior partial work after its
+        # first success. A failure moves the whole layout back immediately.
+        partial = layout_history.where(
+            history.status == "succeeded",
+            history.run_id.is_distinct_from(run_id),
+        ).exists()
+        failures = OcrVerificationTask.attempts + OcrVerificationTask.transient_count
+        # Apply layout priority to ready checks so cooldowns cannot stall other work.
+        return session.scalar(
+            select(OcrVerificationTask.id).where(
+                OcrVerificationTask.run_id == int(run_id),
+                OcrVerificationTask.status.in_(tuple(_ACTIVE_TASK_STATUSES)),
                 OcrVerificationTask.model_name.not_in(blocked_models),
                 (OcrVerificationTask.next_retry_at.is_(None))
-                | (OcrVerificationTask.next_retry_at <= now)
+                | (OcrVerificationTask.next_retry_at <= now),
+            ).order_by(
+                case((failed, 2), (partial, 1), else_=0),
+                failures,
+                case((failures > 0, OcrVerificationTask.updated_at)),
+                OcrVerificationTask.id,
             ).limit(1)
-        ).scalar_one_or_none()
-        return None if task is None else int(task.id)
+        )
 
 
 def _has_active_tasks(run_id: int) -> bool:

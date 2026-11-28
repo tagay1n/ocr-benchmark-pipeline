@@ -140,6 +140,7 @@ class OcrVerificationTask(Base):
     layout_id: Mapped[int] = mapped_column(ForeignKey("layouts.id", ondelete="CASCADE"), nullable=False)
     model_name: Mapped[str] = mapped_column(String, nullable=False)
     evidence_fingerprint: Mapped[str] = mapped_column(String, nullable=False)
+    base_fingerprint: Mapped[str | None] = mapped_column(String, nullable=True)
     prompt_hash: Mapped[str] = mapped_column(String, nullable=False)
     prompt_version: Mapped[int] = mapped_column(Integer, nullable=False)
     status: Mapped[str] = mapped_column(String, nullable=False, default="pending")
