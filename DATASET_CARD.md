@@ -12,9 +12,11 @@ README.md. Limit configs[].data_files to the released benchmark files.
 
 ## Transcription Guidelines
 
-### Red Circled T at the End of an Article
+### Publication Marks
 
-When a red circled T appears as a standalone mark at the end of an article, omit it from the reference transcription. Preserve the article’s final sentence and its punctuation as printed.
+Omit standalone marks that identify the publication, such as logos or stylized initials, from the reference transcription. Preserve the surrounding article text and punctuation as printed.
+
+#### Examples
 
 ![Final line of an article followed by a red circled T](assets/card/red-circled-t.png)
 
@@ -23,3 +25,11 @@ When a red circled T appears as a standalone mark at the end of an article, omit
 > янәшә. Исеме 1991 елда аклана.
 
 From *Татарстан*, no. 11 (November 2024), p. 63.
+
+![Final line of an article followed by an orange ГМ mark](assets/card/gm-magazine-mark.png)
+
+**Expected transcription**
+
+> мөрәҗәгать итегез.
+
+From *Гаилә һәм мәктәп*, November 2021, p. 37.
