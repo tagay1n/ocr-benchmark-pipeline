@@ -15,6 +15,7 @@ class OcrReviewLookalikesTests(unittest.TestCase):
         self.temp_dir = TemporaryDirectory()
         self.project_root = Path(self.temp_dir.name)
         self.test_settings = Settings(
+            supported_ocr_models=("model-a", "model-b"),
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",

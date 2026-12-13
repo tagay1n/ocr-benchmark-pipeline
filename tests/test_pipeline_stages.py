@@ -29,6 +29,7 @@ class PipelineStagesTests(unittest.TestCase):
         self.temp_dir = TemporaryDirectory()
         self.project_root = Path(self.temp_dir.name)
         self.test_settings = Settings(
+            supported_ocr_models=("model-a", "model-b"),
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -255,6 +256,13 @@ class PipelineStagesTests(unittest.TestCase):
             loaded = config.load_settings()
 
         self.assertEqual(loaded.gemini_keys, ("key-1", "key-2", "key-3"))
+
+    def test_settings_without_config_has_no_model_lists(self) -> None:
+        with patch.dict(os.environ, {"PROJECT_ROOT": str(self.project_root)}, clear=True):
+            loaded = config.load_settings()
+
+        self.assertEqual(loaded.supported_ocr_models, ())
+        self.assertEqual(loaded.ocr_verification_models, ())
 
     def test_settings_loads_supported_ocr_models_from_yaml(self) -> None:
         config_path = self.project_root / "config.yaml"
@@ -553,6 +561,7 @@ class PipelineStagesTests(unittest.TestCase):
 
     def test_ocr_extract_handler_uses_gemini_keys(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=self.test_settings.supported_ocr_models,
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -609,6 +618,7 @@ class PipelineStagesTests(unittest.TestCase):
 
     def test_ocr_extract_writes_prompt_debug_artifact(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=self.test_settings.supported_ocr_models,
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -668,6 +678,7 @@ class PipelineStagesTests(unittest.TestCase):
 
     def test_ocr_extract_stores_exhausted_keys_in_model_quota_state(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=self.test_settings.supported_ocr_models,
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -730,6 +741,7 @@ class PipelineStagesTests(unittest.TestCase):
 
     def test_ocr_review_flow_updates_output_and_marks_reviewed(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=self.test_settings.supported_ocr_models,
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -791,6 +803,7 @@ class PipelineStagesTests(unittest.TestCase):
 
     def test_manual_ocr_reextract_refreshes_outputs_and_resets_reviewed_status(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=self.test_settings.supported_ocr_models,
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -979,6 +992,7 @@ class PipelineStagesTests(unittest.TestCase):
 
     def test_manual_ocr_reextract_selected_layouts_updates_only_selected_outputs(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=self.test_settings.supported_ocr_models,
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -1050,6 +1064,7 @@ class PipelineStagesTests(unittest.TestCase):
 
     def test_manual_ocr_reextract_failure_marks_layout_failed_for_manual_recovery(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=self.test_settings.supported_ocr_models,
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",

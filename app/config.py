@@ -7,19 +7,7 @@ from pathlib import Path
 import yaml
 
 DEFAULT_EXTENSIONS = (".jpg", ".jpeg", ".png", ".tif", ".tiff", ".webp")
-DEFAULT_SUPPORTED_OCR_MODELS = (
-    "gemini-3.6-flash",
-    "gemini-3.7-flash",
-    "gemini-3.5-flash",
-    "gemini-3-flash-preview",
-)
-DEFAULT_OCR_VERIFICATION_MODELS = (
-    "gemini-4-hydrogen",
-    "gemini-3.6-flash",
-    "gemini-3.8-flash",
-    "gemini-3-flash-preview",
-)
-DEFAULT_OCR_VERIFICATION_FALLBACK_MODELS: tuple[str, ...] = ()
+DEFAULT_VERIFICATION_TOTAL = 3
 
 
 @dataclass(frozen=True)
@@ -32,10 +20,10 @@ class Settings:
     enable_background_jobs: bool
     gemini_keys: tuple[str, ...] = ()
     gemini_usage_path: Path | None = None
-    supported_ocr_models: tuple[str, ...] = DEFAULT_SUPPORTED_OCR_MODELS
-    ocr_verification_models: tuple[str, ...] = DEFAULT_OCR_VERIFICATION_MODELS
-    ocr_verification_fallback_models: tuple[str, ...] = DEFAULT_OCR_VERIFICATION_FALLBACK_MODELS
-    ocr_verification_total_models: int = 4
+    supported_ocr_models: tuple[str, ...] = ()
+    ocr_verification_models: tuple[str, ...] = ()
+    ocr_verification_fallback_models: tuple[str, ...] = ()
+    ocr_verification_total_models: int = DEFAULT_VERIFICATION_TOTAL
     ocr_verification_attempts_per_model: int = 2
     ocr_verification_prompt_version: int = 1
 
@@ -145,20 +133,14 @@ def _coerce_gemini_keys(raw: object) -> tuple[str, ...]:
     return tuple(deduplicated)
 
 
-def _coerce_supported_ocr_models(
-    raw: object,
-    *,
-    default: tuple[str, ...] = DEFAULT_SUPPORTED_OCR_MODELS,
-) -> tuple[str, ...]:
-    if raw is None:
-        return default
+def _coerce_supported_ocr_models(raw: object) -> tuple[str, ...]:
     values: list[str] = []
     if isinstance(raw, str):
         values = [part for part in raw.split(",")]
     elif isinstance(raw, list):
         values = [str(value) for value in raw]
     else:
-        return default
+        return ()
 
     deduplicated: list[str] = []
     seen: set[str] = set()
@@ -168,8 +150,6 @@ def _coerce_supported_ocr_models(
             continue
         seen.add(normalized)
         deduplicated.append(normalized)
-    if not deduplicated:
-        return default
     return tuple(deduplicated)
 
 
@@ -206,29 +186,15 @@ def load_settings() -> Settings:
     verification_config = config.get("ocr_verification")
     if not isinstance(verification_config, dict):
         verification_config = {}
-    verification_models_env = os.getenv("OCR_VERIFICATION_MODELS")
-    verification_models_raw = (
-        verification_models_env
-        if verification_models_env is not None
-        else verification_config.get("models", DEFAULT_OCR_VERIFICATION_MODELS)
-    )
     verification_models_value = _coerce_supported_ocr_models(
-        verification_models_raw,
-        default=DEFAULT_OCR_VERIFICATION_MODELS,
-    )
-    verification_fallback_models_env = os.getenv("OCR_VERIFICATION_FALLBACK_MODELS")
-    verification_fallback_models_raw = (
-        verification_fallback_models_env
-        if verification_fallback_models_env is not None
-        else verification_config.get("fallback_models", DEFAULT_OCR_VERIFICATION_FALLBACK_MODELS)
+        os.getenv("OCR_VERIFICATION_MODELS", verification_config.get("models"))
     )
     verification_fallback_models_value = _coerce_supported_ocr_models(
-        verification_fallback_models_raw,
-        default=DEFAULT_OCR_VERIFICATION_FALLBACK_MODELS,
+        os.getenv("OCR_VERIFICATION_FALLBACK_MODELS", verification_config.get("fallback_models"))
     )
     verification_total_models_value = _parse_positive_int(
-        os.getenv("OCR_VERIFICATION_TOTAL_MODELS", verification_config.get("total_models_per_region", 4)),
-        default=4,
+        os.getenv("OCR_VERIFICATION_TOTAL_MODELS", verification_config.get("total_models_per_region")),
+        default=DEFAULT_VERIFICATION_TOTAL,
         minimum=2,
         maximum=10,
     )

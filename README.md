@@ -74,7 +74,7 @@ Optionally run non-blocking OCR verification after review. It compares each revi
 
 ## Configuration
 
-Defaults are loaded from `config.yaml` (or `APP_CONFIG_PATH`).
+Configure both model lists and the verification threshold in `config.yaml` (or `APP_CONFIG_PATH`). Environment variables take precedence. There are no built-in model lists. Restart the backend after changes.
 
 ```yaml
 source_dir: input
@@ -89,28 +89,27 @@ allowed_image_extensions:
   - .webp
 enable_background_jobs: true
 supported_ocr_models:
-  - gemini-3.7-flash
   - gemini-3.6-flash
-  - gemini-3.5-flash
   - gemini-3-flash-preview
 ocr_verification:
   models:
-    - gemini-4-hydrogen
+    - gemini-3.5-flash-lite
     - gemini-3.6-flash
     - gemini-3.8-flash
     - gemini-3-flash-preview
+    - gemini-4-hydrogen
   fallback_models: []
-  total_models_per_region: 4
+  total_models_per_region: 3
   attempts_per_model: 2
   prompt_version: 1
 gemini_keys: []
 ```
 
-The ordered `supported_ocr_models` list in `config.yaml` is the source of truth for OCR models. Its first entry is used as the default for batch and manual OCR; `SUPPORTED_OCR_MODELS` can override the complete list.
+The ordered `supported_ocr_models` list is the source of truth for OCR models. Its first entry is used as the default for batch and manual OCR; `SUPPORTED_OCR_MODELS` can override the complete list.
 
-The ordered `ocr_verification.models` pool is independent from the default OCR model order. Verification initially selects up to `total_models_per_region - 1` distinct models from this primary pool and excludes the model stored on the canonical OCR output. The default total of four includes the original OCR model and three validators, with Gemini 4 Hydrogen first in the primary pool, followed by Gemini 3.6 Flash, Gemini 3.8 Flash, and Gemini 3 Flash Preview. Gemini 3.5 Flash is excluded from new verification requests; its stored outputs remain in the database but no longer count toward current evidence. `ocr_verification.fallback_models` is an optional ordered secondary pool and defaults to empty. The default verification candidates are limited to Gemini 3 Flash Preview, 3.6 Flash, 3.8 Flash, and 4 Hydrogen; Gemini 3.7 Flash is excluded. Duplicate entries across both pools and the source model are excluded. A replacement is added only when a validator slot becomes unavailable and the configured number of distinct successful validators has not been reached. Full evidence requires `total_models_per_region - 1` successful eligible validators, including replacements; fewer results are reduced evidence. Increment `prompt_version` when verification prompt behavior changes; stored outputs with an older prompt version are not reused.
+The ordered `ocr_verification.models` pool is independent from the default OCR model order. Verification initially selects up to `total_models_per_region - 1` distinct models from this primary pool and excludes the model stored on the canonical OCR output. The default total of three includes the original OCR model and two validators. The primary pool starts with Gemini 3.5 Flash-Lite, followed by Gemini 3.6 Flash, Gemini 3.8 Flash, Gemini 3 Flash Preview, and Gemini 4 Hydrogen. `ocr_verification.fallback_models` is an optional ordered secondary pool and defaults to empty. The scheduler deduplicates model IDs across both pools. It adds a replacement when a validator slot becomes unavailable and the finding still needs successful validators. Full evidence requires `total_models_per_region - 1` successful eligible validators, including replacements. One successful validator gives reduced evidence at the default setting. Agreement requires every successful validator output to match the reviewed text exactly. A single difference counts as disagreement, even with full evidence. Increment `prompt_version` when verification prompt behavior changes so the scheduler requests fresh outputs.
 
-Starting or resuming verification checks all eligible unresolved crops, including crops that already have two validator results. Existing completed results are reused and only missing model checks are added. Queued tasks for models removed from both configured pools become `unavailable` during preparation or before the worker selects its next task, without a Gemini request or an additional attempt. Completed outputs remain stored; removed-model outputs no longer count toward current evidence. This prevents retired models from holding up the queue. Crops explicitly resolved by keeping, applying, or editing text are excluded from new checks and replacements. Changing the model pool or validator count preserves these human decisions while the crop evidence and reviewed text are unchanged. Changing crop evidence or reviewed text invalidates the decision; an explicit per-crop recheck also clears it. Verification remains manually started.
+Starting or resuming verification checks all eligible unresolved crops, including crops that already have one validator result. Existing completed results are reused and only missing model checks are added. Queued tasks for models removed from both configured pools become `unavailable` during preparation or before the worker selects its next task, without a Gemini request or an additional attempt. Completed outputs remain stored; removed-model outputs no longer count toward current evidence. This prevents retired models from holding up the queue. Crops explicitly resolved by keeping, applying, or editing text are excluded from new checks and replacements. Changing the model pool or validator count preserves these human decisions while the crop evidence and reviewed text are unchanged. Changing crop evidence or reviewed text invalidates the decision; an explicit per-crop recheck also clears it. Verification remains manually started.
 
 Gemini 4 requests omit the unsupported custom temperature parameter and retain the model's default thinking level (Hydrogen: high). Older models retain the configured temperature. The same structured JSON response schema is used for both generations.
 

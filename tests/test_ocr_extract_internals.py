@@ -36,6 +36,7 @@ class OcrExtractInternalsTests(unittest.TestCase):
         self.temp_dir = TemporaryDirectory()
         self.project_root = Path(self.temp_dir.name)
         self.test_settings = Settings(
+            supported_ocr_models=("model-a", "model-b"),
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -817,6 +818,7 @@ class OcrExtractInternalsTests(unittest.TestCase):
 
     def test_extract_ocr_for_page_skip_layout_writes_skip_output_without_requests(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=("model-a", "model-b"),
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
@@ -979,6 +981,7 @@ class OcrExtractInternalsTests(unittest.TestCase):
 
     def test_extract_ocr_quota_rotation_is_not_limited_by_non_quota_retries(self) -> None:
         self.test_settings = Settings(
+            supported_ocr_models=("model-a", "model-b"),
             project_root=self.project_root,
             source_dir=self.project_root / "input",
             db_path=self.project_root / "data" / "test.db",
